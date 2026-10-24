@@ -25,7 +25,7 @@ pkill sunshine
 #For supported versions
 sudo "$USER_HOME/bin/all-ways-egpu" set-compositor-primary egpu
 #For all the rest
-systemctl --machine="${USER_NAME}@.host" --user set-environment MESA_VK_DEVICE_SELECT=${EGPU_ID}
+systemctl --machine="${USER_NAME}@.host" --user set-environment MESA_VK_DEVICE_SELECT="${EGPU_ID}"
 sleep 1
 
 # audio
@@ -37,6 +37,8 @@ if [ "$NO_APPLY" = false ]; then
 fi
 
 echo 0 | sudo tee /sys/class/backlight/*/brightness
+
+systemctl restart display-manager
 
 # sunshine
 sleep 30

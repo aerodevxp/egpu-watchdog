@@ -41,6 +41,7 @@ find_pci() {
 }
 
 NODRM_SINCE=""
+BOOT_DONE=false
 
 #await proper boot
 sleep 5
@@ -79,12 +80,13 @@ while true; do
                     "$USER_HOME/bin/switch-internal.sh" "$IGPU_ID"
                     ;;
             esac
-        elif [ "$CURR_STATE" = "present" ]; then
-            # Already present, so no settings change, but need to set things up to use the eGPU
+        elif [ "$CURR_STATE" = "present" ] && [ "$BOOT_DONE" = false ]; then
+            # Boot-time only: re-init eGPU without applying profiles
             log "state: still present, re-initializing eGPU (no profile apply)"
             "$USER_HOME/bin/switch-egpu.sh" "$EGPU_ID" --no-apply
         fi
         # If CURR_STATE="absent" and PREV_STATE="absent", do nothing — preserves settings
+        BOOT_DONE=true
     fi
 
     [ "$CURR_STATE" != "pending" ] && echo "$CURR_STATE" > "$STATE_FILE"
