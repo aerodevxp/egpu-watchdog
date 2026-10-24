@@ -1,16 +1,20 @@
 #!/bin/bash
-
 if [ "$EUID" -ne 0 ]; then
     exec sudo -E bash "$0" "$@"
 fi
 
-#getting the egpu ID from the watchdog call
 EGPU_ID="$1"
-[ -z "$EGPU_ID" ] && { echo "Usage: $0 <EGPU_PCI_ID> (e.g., 1002:73bf)"; exit 1; }
+NO_APPLY=false
+
+# Check for --no-apply flag
+for arg in "$@"; do
+    [ "$arg" = "--no-apply" ] && NO_APPLY=true
+done
+
+[ -z "$EGPU_ID" ] && { echo "Usage: $0 <EGPU_PCI_ID> [--no-apply]"; exit 1; }
 
 USER_NAME=$(getent passwd 1000 | cut -d: -f1)
 USER_HOME=$(getent passwd 1000 | cut -d: -f6)
-
 [ -z "$USER_NAME" ] && { echo "Could not find user with UID 1000"; exit 1; }
 
 systemctl stop display-manager
@@ -24,18 +28,13 @@ sudo "$USER_HOME/bin/all-ways-egpu" set-compositor-primary egpu
 systemctl --machine="${USER_NAME}@.host" --user set-environment MESA_VK_DEVICE_SELECT=${EGPU_ID}
 sleep 1
 
-# for Bazzite
-sudo -i -u "$USER_NAME" cardwire debug refresh-gpu
-
-
-systemctl restart display-manager
 # audio
 sudo -i -u "$USER_NAME" pactl set-default-sink alsa_output.pci-0000_08_00.1.hdmi-stereo-extra3
 
-
 #SETTINGS (CHANGE THIS PATH TO YOUR DOCKSETTINGS LOCATION)
-sudo -i -u "$USER_NAME" "$USER_HOME/bin/egpudocksettings-main/docksettings.sh" -g egpu
-
+if [ "$NO_APPLY" = false ]; then
+    sudo -i -u "$USER_NAME" "$USER_HOME/bin/egpudocksettings-main/docksettings.sh" -g egpu
+fi
 
 echo 0 | sudo tee /sys/class/backlight/*/brightness
 

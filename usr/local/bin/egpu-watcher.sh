@@ -7,14 +7,14 @@ LOG="/var/log/egpu-watcher.log"
 log() { printf '%s %s\n' "$(date +%T)" "$*" | tee -a "$LOG"; }
 
 log "started"
+USER_UID=1000 #change if needed
 
-USER_NAME=$(getent passwd 1000 | cut -d: -f1)
-USER_HOME=$(getent passwd 1000 | cut -d: -f6)
-USER_UID=1000
+USER_NAME=$(getent passwd $USER_UID | cut -d: -f1)
+USER_HOME=$(getent passwd $USER_UID | cut -d: -f6)
 
 [ -z "$USER_NAME" ] && { log "no uid 1000"; exit 1; }
 
-STATE_FILE="/run/user/${USER_UID}/egpu-watcher.state"
+STATE_FILE="/var/lib/egpu-watcher.state"
 EGPU_ID="1002:73bf" #RX6800
 IGPU_ID="1002:1638" #z1 extreme igpu
 EGPU_VENDOR="${EGPU_ID%%:*}"
@@ -22,7 +22,7 @@ EGPU_DEVICE="${EGPU_ID##*:}"
 
 NODRM_TIMEOUT=8
 
-rm -rf "$STATE_FILE"
+mkdir -p "$(dirname "$STATE_FILE")"
 
 norm() { printf '%s' "$1" | tr 'A-F' 'a-f' | sed 's/^0x//'; }
 
@@ -67,16 +67,24 @@ while true; do
         fi
     fi
 
-    if [ "$PREV_STATE" != "$CURR_STATE" ] && [ "$CURR_STATE" != "pending" ]; then
-        log "state: $PREV_STATE -> $CURR_STATE"
-        case "$CURR_STATE" in
-            present)
-                "$USER_HOME/bin/switch-egpu.sh" "$EGPU_ID"
-                ;;
-            absent)
-                "$USER_HOME/bin/switch-internal.sh" "$IGPU_ID"
-                ;;
-        esac
+    if [ "$CURR_STATE" != "pending" ]; then
+        if [ "$PREV_STATE" != "$CURR_STATE" ]; then
+            # Actual state change — full switch with profile apply
+            log "state: $PREV_STATE -> $CURR_STATE"
+            case "$CURR_STATE" in
+                present)
+                    "$USER_HOME/bin/switch-egpu.sh" "$EGPU_ID"
+                    ;;
+                absent)
+                    "$USER_HOME/bin/switch-internal.sh" "$IGPU_ID"
+                    ;;
+            esac
+        elif [ "$CURR_STATE" = "present" ]; then
+            # Already present, so no settings change, but need to set things up to use the eGPU
+            log "state: still present, re-initializing eGPU (no profile apply)"
+            "$USER_HOME/bin/switch-egpu.sh" "$EGPU_ID" --no-apply
+        fi
+        # If CURR_STATE="absent" and PREV_STATE="absent", do nothing — preserves settings
     fi
 
     [ "$CURR_STATE" != "pending" ] && echo "$CURR_STATE" > "$STATE_FILE"
