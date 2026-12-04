@@ -14,6 +14,9 @@ USER_HOME=$(getent passwd $USER_UID | cut -d: -f6)
 
 [ -z "$USER_NAME" ] && { log "no uid 1000"; exit 1; }
 
+DOCK_SCRIPT="$USER_HOME/.docksettings/docksettings.sh"
+DOCK_STATE="$(dirname "$DOCK_SCRIPT")/docksettings/global_state"
+
 STATE_FILE="/var/lib/egpu-watcher.state"
 EGPU_ID="1002:73bf" #RX6800
 IGPU_ID="1002:1638" #z1 extreme igpu
@@ -40,8 +43,14 @@ find_pci() {
     return 1
 }
 
+# Last successfully applied profile, as recorded by docksettings
+applied_state() {
+    grep -oE '\b(igpu|egpu)\b' "$DOCK_STATE" 2>/dev/null | tail -1
+}
+
 NODRM_SINCE=""
 BOOT_DONE=false
+RETRIES=0
 
 #await proper boot
 sleep 5
@@ -68,10 +77,17 @@ while true; do
         fi
     fi
 
+    # Hardware state -> docksettings vocabulary
+    DESIRED="igpu"
+    [ "$CURR_STATE" = "present" ] && DESIRED="egpu"
+
     if [ "$CURR_STATE" != "pending" ]; then
-        if [ "$PREV_STATE" != "$CURR_STATE" ]; then
-            # Actual state change — full switch with profile apply
-            log "state: $PREV_STATE -> $CURR_STATE"
+        APPLIED=$(applied_state)
+
+        # Act on a state change, or whenever what's applied doesn't match
+        # the hardware — a failed switch is retried instead of being lost.
+        if [ "$CURR_STATE" != "$PREV_STATE" ] || [ "$DESIRED" != "$APPLIED" ]; then
+            log "state: $PREV_STATE -> $CURR_STATE (applied: ${APPLIED:-none}, desired: $DESIRED)"
             case "$CURR_STATE" in
                 present)
                     "$USER_HOME/bin/switch-egpu.sh" "$EGPU_ID"
@@ -80,12 +96,22 @@ while true; do
                     "$USER_HOME/bin/switch-internal.sh" "$IGPU_ID"
                     ;;
             esac
+
+            APPLIED=$(applied_state)
+            if [ "$DESIRED" = "$APPLIED" ]; then
+                RETRIES=0
+            else
+                RETRIES=$(( RETRIES + 1 ))
+                BACKOFF=$(( 5 * RETRIES ))
+                [ "$BACKOFF" -gt 60 ] && BACKOFF=60
+                log "switch did not stick (applied: ${APPLIED:-none}, desired: $DESIRED) - retry in ${BACKOFF}s"
+                sleep "$BACKOFF"
+            fi
         elif [ "$CURR_STATE" = "present" ] && [ "$BOOT_DONE" = false ]; then
             # Boot-time only: re-init eGPU without applying profiles
             log "state: still present, re-initializing eGPU (no profile apply)"
             "$USER_HOME/bin/switch-egpu.sh" "$EGPU_ID" --no-apply
         fi
-        # If CURR_STATE="absent" and PREV_STATE="absent", do nothing — preserves settings
         BOOT_DONE=true
     fi
 
@@ -96,8 +122,7 @@ while true; do
         elapsed=$(( $(date +%s) - NODRM_SINCE ))
         if [ "$elapsed" -ge "$NODRM_TIMEOUT" ]; then
             log "no DRM for ${elapsed}s - rebooting"
-            [ -e "$PCI/driver" ] && syswrite "$PCI/remove" 1
-            echo "reb"
+            [ -e "$PCI/remove" ] && echo 1 > "$PCI/remove"
             echo s | sudo tee /proc/sysrq-trigger    # sync
             echo u | sudo tee /proc/sysrq-trigger    # remount everything read-only
             echo b | sudo tee /proc/sysrq-trigger    # reboot now
