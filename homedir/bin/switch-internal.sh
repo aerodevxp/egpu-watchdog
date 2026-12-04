@@ -13,19 +13,34 @@ USER_NAME=$(getent passwd 1000 | cut -d: -f1)
 USER_HOME=$(getent passwd 1000 | cut -d: -f6)
 [ -z "$USER_NAME" ] && { echo "Could not find user with UID 1000"; exit 1; }
 
+# Rewritten by install.sh to wherever docksettings actually lives
+DOCK_SCRIPT="$USER_HOME/.docksettings/docksettings.sh"
+
 systemctl stop display-manager
 systemctl --machine="${USER_NAME}@.host" --user stop sunshine
 pkill sunshine
 
+if [ -f "$USER_HOME/bin/all-ways-egpu" ]; then
+    "$USER_HOME/bin/all-ways-egpu" set-compositor-primary internal
+else
+    echo "WARNING: all-ways-egpu not found, skipping compositor primary switch"
+fi
 
-sudo "$USER_HOME/bin/all-ways-egpu" set-compositor-primary internal
 systemctl --machine="${USER_NAME}@.host" --user set-environment MESA_VK_DEVICE_SELECT="$IGPU_ID"
-sudo -i -u "$USER_NAME" cardwire debug refresh-gpu
 
-echo 30000 | sudo tee /sys/class/backlight/*/brightness
+if command -v cardwire >/dev/null 2>&1; then
+    sudo -i -u "$USER_NAME" cardwire debug refresh-gpu
+else
+    echo "WARNING: cardwire not found, skipping GPU refresh"
+fi
 
-#SETTINGS - CHANGE THIS PATH
-sudo -i -u "$USER_NAME" "$USER_HOME/bin/egpudocksettings/docksettings.sh" -g igpu
+echo 30000 | tee /sys/class/backlight/*/brightness
+
+if [ -f "$DOCK_SCRIPT" ]; then
+    sudo -i -u "$USER_NAME" "$DOCK_SCRIPT" -g igpu || echo "WARNING: docksettings failed"
+else
+    echo "WARNING: docksettings not found at $DOCK_SCRIPT"
+fi
 
 systemctl restart display-manager
 sleep 15
