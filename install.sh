@@ -50,6 +50,29 @@ USER_NAME=$(echo "$USER_INFO" | cut -d: -f1)
 USER_HOME=$(echo "$USER_INFO" | cut -d: -f6)
 info "Primary user: ${CYAN}$USER_NAME${NC} (${CYAN}$USER_HOME${NC})"
 
+# ============================================================
+# Exec location
+# /usr/local/bin is the normal place, but on rpm-ostree images
+# (Bazzite, Silverblue, Kinoite) /usr is immutable and /usr/local is a
+# plain directory on it, so it is not writable. Fall back to /var/lib.
+# ============================================================
+is_ro() {
+    command -v findmnt >/dev/null 2>&1 || return 1
+    findmnt -no OPTIONS -T "$1" 2>/dev/null | tr ',' '\n' | grep -qx ro
+}
+
+if [ ! -d /usr/local/bin ] || is_ro /usr/local/bin; then
+    EXEC_DIR="/var/lib/egpu-watcher"
+    EXEC_MODE="varlib"
+    warn "/usr/local/bin is missing or on a read-only mount (immutable root image)."
+    warn "Installing the watcher to $EXEC_DIR instead."
+else
+    EXEC_DIR="/usr/local/bin"
+    EXEC_MODE="usr"
+fi
+EXEC_PATH="$EXEC_DIR/egpu-watcher.sh"
+info "Exec location: ${CYAN}$EXEC_PATH${NC}"
+
 # Stop existing service
 systemctl stop egpu-watcher.service 2>/dev/null || true
 
@@ -91,7 +114,6 @@ DOCKSETTINGS_DIR=""
 if [ "$DOCKSETTINGS_INPUT" = "skip" ]; then
     warn "Docksettings skipped. Game settings will not be switched."
 elif [ -z "$DOCKSETTINGS_INPUT" ]; then
-    # Clone from GitHub to ~/.docksettings
     DOCKSETTINGS_DIR="$USER_HOME/.docksettings"
 
     if ! command -v git >/dev/null 2>&1; then
@@ -110,7 +132,6 @@ elif [ -z "$DOCKSETTINGS_INPUT" ]; then
         }
     fi
 else
-    # User provided a path — expand ~ if needed
     DOCKSETTINGS_DIR="${DOCKSETTINGS_INPUT/#\~/$USER_HOME}"
 fi
 
@@ -184,6 +205,7 @@ echo "  User:          $USER_NAME"
 echo "  Home:          $USER_HOME"
 echo "  eGPU ID:       $EGPU_ID"
 echo "  iGPU ID:       $IGPU_ID"
+echo "  Watcher:       $EXEC_PATH ($EXEC_MODE)"
 echo "  Dock Settings: ${DOCKSETTINGS_SCRIPT:-skipped}"
 echo "  all-ways-egpu: ${ALL_WAYS_EGPU:-NOT FOUND}"
 echo "  Service runs:  as root"
@@ -205,77 +227,43 @@ info "Patching scripts..."
 WATCHER="$TMPDIR/egpu-watcher.sh"
 info "Patching egpu-watcher.sh..."
 
-# Replace GPU IDs (flexible pattern to match any existing ID value)
 sed -i "s/^EGPU_ID=\"[^\"]*\".*/EGPU_ID=\"$EGPU_ID\"/" "$WATCHER"
 sed -i "s/^IGPU_ID=\"[^\"]*\".*/IGPU_ID=\"$IGPU_ID\"/" "$WATCHER"
 
-# Remove `systemctl stop display-manager` at the top (before the loop)
-# This causes black screen on boot if no eGPU is connected — the watcher
-# only needs to act on state changes, not stop the DM unconditionally
+# Watcher never stops the DM at startup; it only acts on state changes
 sed -i '/^systemctl stop display-manager$/d' "$WATCHER"
 
-# Change STATE_FILE to /run/ (root-accessible, doesn't depend on user session existing)
-sed -i 's|STATE_FILE="/run/user/${USER_UID}/egpu-watcher.state"|STATE_FILE="/run/egpu-watcher.state"|' "$WATCHER"
+# Root-accessible state file, independent of any user session
+sed -i 's|STATE_FILE="/run/user/${USER_UID}/egpu-watcher.state"|STATE_FILE="/var/lib/egpu-watcher.state"|' "$WATCHER"
 
-# Remove `sudo` from switch script calls (service runs as root)
+# Service already runs as root
 sed -i 's|sudo "$USER_HOME/bin/switch-egpu.sh"|"$USER_HOME/bin/switch-egpu.sh"|' "$WATCHER"
 sed -i 's|sudo "$USER_HOME/bin/switch-internal.sh"|"$USER_HOME/bin/switch-internal.sh"|' "$WATCHER"
-
-# Remove `sudo` from tee commands (already root)
 sed -i 's|sudo tee|tee|g' "$WATCHER"
 
-# --- switch-egpu.sh ---
-SWITCH_EGPU="$TMPDIR/switch-egpu.sh"
-info "Patching switch-egpu.sh..."
-
-# Handle docksettings path
 if [ -n "$DOCKSETTINGS_SCRIPT" ]; then
-    # Replace the hardcoded docksettings path with the user's path
-    sed -i 's|\$USER_HOME/bin/egpudocksettings-main/docksettings.sh|__DOCKSETTINGS__|g' "$SWITCH_EGPU"
-    sed -i "s|__DOCKSETTINGS__|$DOCKSETTINGS_SCRIPT|g" "$SWITCH_EGPU"
-else
-    # Comment out the docksettings call so it's skipped gracefully
-    sed -i '/docksettings\.sh/s|^$$[[:space:]]*$$sudo|\1# sudo|' "$SWITCH_EGPU"
+    sed -i "s|^DOCK_SCRIPT=.*|DOCK_SCRIPT=\"$DOCKSETTINGS_SCRIPT\"|" "$WATCHER"
 fi
 
-# Make all-ways-egpu call conditional (skip with warning if not installed)
-sed -i '/sudo "\$USER_HOME\/bin\/all-ways-egpu" set-compositor-primary egpu/c\if [ -f "$USER_HOME/bin/all-ways-egpu" ]; then\n    sudo "$USER_HOME/bin/all-ways-egpu" set-compositor-primary egpu\nelse\n    echo "WARNING: all-ways-egpu not found, skipping compositor primary switch"\nfi' "$SWITCH_EGPU"
-
-# If all-ways-egpu is at a non-default path, update the scripts to use it
-if [ -n "$ALL_WAYS_EGPU" ] && [ "$ALL_WAYS_EGPU" != "$USER_HOME/bin/all-ways-egpu" ]; then
-    sed -i 's|\$USER_HOME/bin/all-ways-egpu|__AWE_PATH__|g' "$SWITCH_EGPU"
-    sed -i "s|__AWE_PATH__|$ALL_WAYS_EGPU|g" "$SWITCH_EGPU"
-fi
-
-# --- switch-internal.sh ---
-SWITCH_INTERNAL="$TMPDIR/switch-internal.sh"
-info "Patching switch-internal.sh..."
-
-# Handle docksettings path
-if [ -n "$DOCKSETTINGS_SCRIPT" ]; then
-    sed -i 's|\$USER_HOME/bin/egpudocksettings-main/docksettings.sh|__DOCKSETTINGS__|g' "$SWITCH_INTERNAL"
-    sed -i "s|__DOCKSETTINGS__|$DOCKSETTINGS_SCRIPT|g" "$SWITCH_INTERNAL"
-else
-    sed -i '/docksettings\.sh/s|^$$[[:space:]]*$$sudo|\1# sudo|' "$SWITCH_INTERNAL"
-fi
-
-# Make all-ways-egpu call conditional
-sed -i '/sudo "\$USER_HOME\/bin\/all-ways-egpu" set-compositor-primary internal/c\    if [ -f "$USER_HOME/bin/all-ways-egpu" ]; then\n        sudo "$USER_HOME/bin/all-ways-egpu" set-compositor-primary internal\n    else\n        echo "WARNING: all-ways-egpu not found, skipping compositor primary switch"\n    fi' "$SWITCH_INTERNAL"
-
-# If all-ways-egpu is at a non-default path, update the scripts
-if [ -n "$ALL_WAYS_EGPU" ] && [ "$ALL_WAYS_EGPU" != "$USER_HOME/bin/all-ways-egpu" ]; then
-    sed -i 's|\$USER_HOME/bin/all-ways-egpu|__AWE_PATH__|g' "$SWITCH_INTERNAL"
-    sed -i "s|__AWE_PATH__|$ALL_WAYS_EGPU|g" "$SWITCH_INTERNAL"
-fi
+# --- switch scripts ---
+for S in "$TMPDIR/switch-egpu.sh" "$TMPDIR/switch-internal.sh"; do
+    if [ -n "$DOCKSETTINGS_SCRIPT" ]; then
+        sed -i "s|^DOCK_SCRIPT=.*|DOCK_SCRIPT=\"$DOCKSETTINGS_SCRIPT\"|" "$S"
+    fi
+    if [ -n "$ALL_WAYS_EGPU" ] && [ "$ALL_WAYS_EGPU" != "$USER_HOME/bin/all-ways-egpu" ]; then
+        sed -i "s|^\$USER_HOME/bin/all-ways-egpu|$ALL_WAYS_EGPU|g" "$S"
+        sed -i "s|\"\$USER_HOME/bin/all-ways-egpu\"|\"$ALL_WAYS_EGPU\"|g" "$S"
+    fi
+done
 
 # --- egpu-watcher.service ---
 SERVICE="$TMPDIR/egpu-watcher.service"
 info "Patching egpu-watcher.service..."
 
-# Remove User, Group, Environment lines so the service runs as root
 sed -i '/^User=/d' "$SERVICE"
 sed -i '/^Group=/d' "$SERVICE"
 sed -i '/^Environment=/d' "$SERVICE"
+sed -i "s|^ExecStart=.*|ExecStart=$EXEC_PATH|" "$SERVICE"
 
 # ============================================================
 # Install files
@@ -283,24 +271,38 @@ sed -i '/^Environment=/d' "$SERVICE"
 echo ""
 info "Installing files..."
 
-# Create user bin directory
 mkdir -p "$USER_HOME/bin"
 chown "$USER_NAME":"$USER_NAME" "$USER_HOME/bin"
 
-# Install watcher (system-wide, root-owned)
-cp "$WATCHER" /usr/local/bin/egpu-watcher.sh
-chmod 755 /usr/local/bin/egpu-watcher.sh
+mkdir -p "$EXEC_DIR"
+cp "$WATCHER" "$EXEC_PATH"
+chmod 755 "$EXEC_PATH"
+chown root:root "$EXEC_PATH"
 
-# Install switch scripts (user-owned, but executable by root)
-cp "$SWITCH_EGPU" "$USER_HOME/bin/switch-egpu.sh"
+if [ "$EXEC_MODE" = "varlib" ]; then
+    # /var/lib gets var_lib_t by default; init_t needs bin_t to exec it
+    if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+        if command -v semanage >/dev/null 2>&1; then
+            semanage fcontext -a -t bin_t "$EXEC_DIR(/.*)?" 2>/dev/null ||
+                semanage fcontext -m -t bin_t "$EXEC_DIR(/.*)?" 2>/dev/null
+            restorecon -Rv "$EXEC_DIR" 2>/dev/null
+            info "SELinux label set to bin_t (persistent)."
+        else
+            chcon -t bin_t "$EXEC_PATH"
+            warn "policycoreutils-python-utils not installed; used chcon (not persistent across relabels)."
+            warn "For a persistent label: rpm-ostree install policycoreutils-python-utils, reboot, re-run."
+        fi
+    fi
+fi
+
+cp "$TMPDIR/switch-egpu.sh" "$USER_HOME/bin/switch-egpu.sh"
 chmod 755 "$USER_HOME/bin/switch-egpu.sh"
 chown "$USER_NAME":"$USER_NAME" "$USER_HOME/bin/switch-egpu.sh"
 
-cp "$SWITCH_INTERNAL" "$USER_HOME/bin/switch-internal.sh"
+cp "$TMPDIR/switch-internal.sh" "$USER_HOME/bin/switch-internal.sh"
 chmod 755 "$USER_HOME/bin/switch-internal.sh"
 chown "$USER_NAME":"$USER_NAME" "$USER_HOME/bin/switch-internal.sh"
 
-# Install service file
 cp "$SERVICE" /etc/systemd/system/egpu-watcher.service
 chmod 644 /etc/systemd/system/egpu-watcher.service
 
@@ -321,7 +323,6 @@ fi
 
 chmod 440 "$SUDOERS_FILE"
 
-# Validate sudoers
 if command -v visudo >/dev/null 2>&1; then
     if ! visudo -cf "$SUDOERS_FILE" >/dev/null 2>&1; then
         warn "Sudoers validation failed. Check $SUDOERS_FILE manually."
@@ -344,7 +345,7 @@ echo ""
 info "=== Installation Complete ==="
 echo ""
 echo "Files installed:"
-echo "  /usr/local/bin/egpu-watcher.sh"
+echo "  $EXEC_PATH"
 echo "  $USER_HOME/bin/switch-egpu.sh"
 echo "  $USER_HOME/bin/switch-internal.sh"
 echo "  /etc/systemd/system/egpu-watcher.service"
@@ -353,6 +354,7 @@ echo ""
 echo "Configuration:"
 echo "  eGPU ID:       $EGPU_ID"
 echo "  iGPU ID:       $IGPU_ID"
+echo "  Watcher:       $EXEC_PATH ($EXEC_MODE)"
 echo "  Dock Settings: ${DOCKSETTINGS_SCRIPT:-skipped}"
 if [ -z "$ALL_WAYS_EGPU" ]; then
     echo "  all-ways-egpu: NOT INSTALLED (compositor primary switch disabled)"
@@ -361,6 +363,13 @@ else
 fi
 echo "  Service runs:  as root"
 echo ""
+
+if [ "$EXEC_MODE" = "varlib" ]; then
+    echo "NOTE: /usr/local/bin is read-only on this image, so the watcher lives in"
+    echo "      $EXEC_DIR and ExecStart was rewritten to match. Re-running this"
+    echo "      installer is safe; it re-detects every time."
+    echo ""
+fi
 
 if [ -z "$DOCKSETTINGS_SCRIPT" ]; then
     echo "NOTE: Docksettings was skipped. Game settings will not be switched."
