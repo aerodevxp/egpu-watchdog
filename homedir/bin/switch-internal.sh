@@ -34,7 +34,8 @@ else
     echo "WARNING: cardwire not found, skipping GPU refresh"
 fi
 
-echo 30000 | tee /sys/class/backlight/*/brightness
+echo 30000 | sudo tee /sys/class/backlight/*/brightness
+udevadm trigger #to avoid duplicate input
 
 if [ -f "$DOCK_SCRIPT" ]; then
     sudo -i -u "$USER_NAME" "$DOCK_SCRIPT" -g igpu || echo "WARNING: docksettings failed"
